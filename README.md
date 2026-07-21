@@ -60,6 +60,15 @@ and positively, so no `allow` can rescue a denylisted address regardless.)
 - `isAllowed(decision, score, minScore=30)` → `boolean`
 - `verdict(signals, scoreRow, {minScore=30, trustedSignals=false})` → `{ decision, reasoning, allowed, shield }`
 
+### The score layer (`score.js`, re-exported from the package root)
+
+The 0-100 numbers, extracted with **byte-identical formulas** (parity-fuzzed against the hosted oracle,
+1100/1100): `computeActivityScore(metrics, {outcomeAdjust=false})` · `computeScoreAgent` ·
+`computeScoreDeployer` · `computeScoreBusiness` · `conductScorePenalty` · `computeScore` (dispatcher).
+The one hosted impurity — an env read inside `computeActivityScore` — is the `outcomeAdjust` option, so
+scoring is fully deterministic. Scores are **advisory by design**: they can raise trust; the fail-closed
+shield always gates first.
+
 See the `signals` shape in `index.js`. Every field is optional except that `deny` **must** carry a genuine
 `available: true` (with `entry: {reason,severity} | null`) or the verdict fails closed to BLOCK. Pass
 `trustedSignals: true` only when the signal bag is locally trusted (see the trust boundary above). Run
