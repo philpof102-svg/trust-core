@@ -6,7 +6,7 @@
   "type": "commonjs",
   "main": "index.js",
   "scripts": {
-    "test": "node test/trust-core.test.js"
+    "test": "node test/trust-core.test.js && node test/score.test.js"
   },
   "keywords": ["trust", "reputation", "x402", "base", "safe-to-pay", "non-custodial", "decentralized"],
   "engines": { "node": ">=18" }

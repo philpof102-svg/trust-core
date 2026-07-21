@@ -194,4 +194,6 @@ function verdict(signals, scoreRow, { minScore = 30, trustedSignals = false } = 
   return { decision: d.decision, reasoning: d.reasoning, allowed: isAllowed(d.decision, scoreRow && scoreRow.score, minScore), shield };
 }
 
-module.exports = { buildShield, preflightDecision, isAllowed, verdict, isSuspiciousTld, tldOf };
+const score = require('./score');
+
+module.exports = { buildShield, preflightDecision, isAllowed, verdict, isSuspiciousTld, tldOf, ...score };
