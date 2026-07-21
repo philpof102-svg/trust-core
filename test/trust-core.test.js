@@ -126,6 +126,74 @@ t('ATTACK: NaN-escape — a present settlement lens with a non-numeric share can
   assert.ok(s.flags.some((f) => f.key === 'settlement-malformed'), 'malformed settlement lens flagged, not skipped');
 });
 
+// ── PRESENTATION PARITY with the hosted classifier (PARITY.md D1-D22) ────────────────────────────────
+console.log('\n  presentation parity — hosted formats verbatim (so the hosted service can delegate here):');
+
+t('PARITY reasonShort: joined "sev:key, sev:key" over ALL flags; "no flags" when observed-empty', () => {
+  const s = buildShield({ deny: OK_DENY, sla: { n: 0, oks: 0 }, settlement: { payerShares: [], totalVol: 0, count: 0 } });
+  // observed zeros: no-probes-yet (low) fires in SLA order BEFORE never-paid (medium) — hosted push order
+  assert.equal(s.reasonShort, 'low:no-probes-yet, medium:never-paid');
+  const clean = buildShield({ deny: OK_DENY, sla: { n: 2, oks: 2 }, settlement: { payerShares: [0.5, 0.5], totalVol: 10, count: 4 } });
+  assert.equal(clean.reasonShort, 'no flags');
+  assert.equal(clean.explainer, 'No risk signals detected. Standard x402 trust assumptions apply.');
+});
+
+t('PARITY explainer: color-generic strings (red/yellow) exactly as hosted', () => {
+  assert.equal(buildShield({ deny: OK_DENY, sla: { n: 4, oks: 0 } }).explainer, 'Multiple risk signals — DO NOT pay this agent without HITL review.');
+  assert.equal(buildShield({ deny: OK_DENY, bazaar: { resourcePath: 'https://x.zzz/' } }).explainer, 'Some risk signals — proceed with caution or low-value test call first.');
+});
+
+t('PARITY flag order: payer → fresh → SLA → bazaar → dormant → never-paid → sniper (hosted push order)', () => {
+  const s = buildShield({ deny: OK_DENY,
+    settlement: { payerShares: [0.5, 0.5], totalVol: 10, count: 0, firstBlock: 1000, headBlock: 100000, lastBlock: 1000 },
+    sla: { n: 0, oks: 0 }, bazaar: { resourcePath: 'http://x.zzz/admin' }, sniper: { launchesSniped: 2, lastSeen: '2026-01-01' } });
+  assert.deepEqual(s.flags.map((f) => f.key),
+    ['fresh-operator', 'no-probes-yet', 'http-not-https', 'suspicious-tld', 'admin-path', 'never-paid', 'known-sniper']);
+});
+
+t('PARITY sniper: row-presence semantics + full hosted detail (fires even at 0 sniped)', () => {
+  const s = buildShield({ deny: OK_DENY, sniper: { launchesSniped: 0, lastSeen: '2026-06-01' } });
+  const f = s.flags.find((x) => x.key === 'known-sniper');
+  assert.ok(f, 'a sniper ROW flags even at 0 — presence is the signal, as hosted');
+  assert.equal(f.severity, 'medium');
+  assert.equal(f.detail, 'Sniped 0 token launches within first 10 blocks. Last seen 2026-06-01.');
+  assert.equal(buildShield({ deny: OK_DENY, sniper: { launchesSniped: 7, lastSeen: 'x' } }).flags[0].severity, 'high');
+});
+
+t('PARITY auto-allow badge: an auto entry SURVIVING to green re-attaches {allowlisted, allowlistLabel}', () => {
+  const green = buildShield({ deny: OK_DENY, allow: { entry: { label: 'vet', reason: 'earned', source: 'auto-allowlist' } } });
+  assert.equal(green.allowlisted, true);
+  assert.equal(green.allowlistLabel, 'vet');
+  assert.equal(green.flags[0].detail, 'Auto-allowlisted (vet): earned — advisory only, risk checks still apply.');
+  const red = buildShield({ deny: OK_DENY, allow: { entry: { label: 'vet', reason: 'earned', source: 'auto-allowlist' } }, sla: { n: 3, oks: 0 } });
+  assert.equal(red.allowlisted, undefined, 'a sybil-flagged auto entry must not carry the trusted badge');
+});
+
+t('PARITY deny-unavailable with errorMessage: hosted fail-closed strings verbatim; asOf only when supplied', () => {
+  const s = buildShield({ deny: { available: false, errorMessage: 'boom' } });
+  assert.equal(s.flags[0].detail, 'Denylist check failed (boom) — cannot confirm this address is not known-bad.');
+  assert.equal(s.explainer, 'BLOCKED (fail-closed): the known-bad denylist could not be checked, so this address cannot be confirmed safe — refusing by default.');
+  assert.ok(!('asOf' in s), 'no asOf supplied ⇒ field absent (hosted has no asOf)');
+  assert.equal(buildShield({ deny: { available: false, asOf: '2026-07-21' } }).asOf, '2026-07-21');
+});
+
+t('PARITY tld heuristic is the hosted one: last-two labels + SAFE_SUFFIXES; unparseable = suspicious', () => {
+  const { isSuspiciousTld: sus, tldOf: t2 } = require('..');
+  assert.equal(t2('https://api.example.tk/x'), '.example.tk');
+  assert.equal(sus('https://api.example.tk/x'), true);
+  assert.equal(sus('https://foo.example.com/x'), false);          // SAFE_SUFFIX .com
+  assert.equal(sus('https://my.app.up.railway.app/x'), false);    // KNOWN_GOOD platform
+  assert.equal(sus('/api/search'), true, 'unparseable URL is suspicious, never silently clean');
+  assert.equal(sus('https://thing.so/x'), false, '.so is safe in the hosted list');
+});
+
+t('GUARD never-paid: fires only on a REAL observed zero — count null/undefined never asserts it', () => {
+  const real = buildShield({ deny: OK_DENY, settlement: { payerShares: [], totalVol: 0, count: 0 } });
+  assert.ok(real.flags.some((f) => f.key === 'never-paid'));
+  const unobserved = buildShield({ deny: OK_DENY, settlement: { payerShares: [], totalVol: 0, count: null } });
+  assert.ok(!unobserved.flags.some((f) => f.key === 'never-paid'), 'count:null is "not observed", not "zero"');
+});
+
 t('REGRESSION: dropping the aggregate lenses (BIII cold start) still honestly degrades, not blocks', () => {
   // the intended honest-degrade: valid local screen (available:true, not listed) + no aggregates observed
   // ⇒ green-UNVERIFIED ⇒ PROCEED_LOW_VALUE (low-value only), NOT a block and NOT a confident PROCEED.
