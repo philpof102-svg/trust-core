@@ -9,5 +9,7 @@
     "test": "node test/trust-core.test.js && node test/score.test.js"
   },
   "keywords": ["trust", "reputation", "x402", "base", "safe-to-pay", "non-custodial", "decentralized"],
+  "files": ["index.js", "score.js", "README.md", "PARITY.md", "LICENSE"],
+  "repository": { "type": "git", "url": "https://github.com/philpof102-svg/trust-core" },
   "engines": { "node": ">=18" }
 }
