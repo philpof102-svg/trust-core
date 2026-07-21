@@ -19,21 +19,33 @@ a silent contract change.
 Deltas 1–3 are presentation; delta 4 is a **deliberate hardening** trust-core keeps (see README, the
 positive-availability gate). Aligning 1–3 is the prerequisite for a green parity test.
 
-## The drift-kill plan (M-ranked — a careful pass on the LIVE classifier, not a rush)
+## The drift-kill — EXECUTED 2026-07-21
 
-1. Port the hosted `tldOf`/`isSuspiciousTld` (`KNOWN_GOOD_HOSTS`+`SAFE_SUFFIXES`) into trust-core so the
-   URL lens is identical (delta 3), and settle one canonical `reasonShort`/`explainer` (deltas 1–2).
-2. Refactor `buildTrustShield(addr, db)` into a thin `gatherShieldSignals(addr, db)` (the ~9 existing SQL
-   reads, unchanged) → `trustCore.buildShield(signals, { trustedSignals: true })`. **Critical:** map the
-   denylist query-THROW → `{ available:false }` and success-no-row → `{ available:true, entry:null }` so
-   the existing fail-closed catch (lines 73–91) is preserved through the pure gate (delta 4).
-3. Re-export `buildTrustShield` / `preflightDecision` / `isAllowed` from trust-core so `gated-proxy.js`,
-   `agent.js` (~15 call sites), and `token-buyer-trust.js` keep working unchanged.
-4. Kill the byte-identical `agent-veille/src/mainstreet/` duplicate — make it import the package.
-5. **Parity fixture test:** `buildShield(gatherShieldSignals(addr, db)) === buildTrustShield_old(addr, db)`
-   over a seeded in-memory DB across a representative address set — must be green before the swap lands.
+A 3-scout map workflow first enumerated the **full** delta list (22, superseding the 4 above — flag
+push ORDER, five detail strings, sniper row-presence semantics, the auto-allow green badge re-attach,
+`deny.errorMessage` interpolation, adapter contracts D16–D20…). Then, in order:
 
-Until this pass runs, the hosted classifier keeps its own copy. That is honest: **BIII already runs the
-decentralized judgment locally** (it does not call the hosted classifier to judge) — this refactor is
-code-hygiene for the *hosted* service so the open and hosted judgments cannot drift, not a change in how
-decentralized a consumer is.
+1. **trust-core adopted the hosted presentation verbatim** (commit `882f681`): hosted
+   `tldOf`/`isSuspiciousTld` wholesale, joined `reasonShort`, color-generic explainers, hosted flag
+   push order, all detail strings, sniper `lastSeen` + row-presence, auto-badge re-attach. Kept (each
+   yields caution, never trust; unreachable via the DB adapter): the positive-availability deny gate,
+   the `trustedSignals` allowlist gate, the malformed-lens guards, and `green-unverified` for the
+   *unobserved*-empty cold start (adapter always supplies observed lenses).
+2. **avisradar delegates** (avisradar commit `cbe689f`): `trust-shield.js` = `gatherShieldSignals(addr,
+   db)` (same ~9 SQL reads, same per-heuristic try/catch) → vendored `trust-core.buildShield(signals,
+   { trustedSignals:true })`. Deny THROW → `{available:false, errorMessage}`; no-row →
+   `{available:true, entry:null}`. Vendored copy (not `file:../` — `railway up` uploads only the tree)
+   + `scripts/test-trust-core-sync.js` byte-equality tripwire vs this canonical repo.
+3. **Proof:** `scripts/test-shield-parity.js` — 53 checks, deep-equal (flag order included) between the
+   delegating implementation and the frozen pre-swap copy (`legacy-trust-shield-frozen.js`) across 17
+   fixture cases + the poisoned-denylist and fully-broken-DB fail-closed contracts. Existing suite
+   green (trust-shield 7 · preflight 13 · denylist 15 · allowlist-containment 7 · conservation 13).
+4. **agent-veille duplicate:** resolved differently — that tree is a STALE fork (pre-fix
+   allowlist-first gate) that was *Railway-linked to the production service* (as was `C:\Users\VolKov`!).
+   All three dangerous links removed (`railway unlink --yes`, verified only the canonical avisradar
+   tree remains linked). The fork is dead weight, not a consumer.
+
+The hosted classifier and this repo now run the SAME judgment. Remaining (deliberate): the hosted
+`oracle.js` still has its own copy of the score formulas — trust-core's `score.js` is parity-fuzzed
+against it (1100/1100), so wiring `oracle.js` to re-export from the vendored copy is safe whenever
+touched next. Deploy of the delegation is Phil's `railway up` gesture.
