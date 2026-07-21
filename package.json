@@ -1,0 +1,13 @@
+{
+  "name": "trust-core",
+  "version": "0.1.0",
+  "description": "MainStreet's trust JUDGMENT, decentralized: a pure, dependency-free classifier that turns injected signals into a safe-to-pay verdict — so any node runs the judgment locally instead of trusting one operator's hosted endpoint. Fail-closed on the known-bad screen.",
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test/trust-core.test.js"
+  },
+  "keywords": ["trust", "reputation", "x402", "base", "safe-to-pay", "non-custodial", "decentralized"],
+  "engines": { "node": ">=18" }
+}
