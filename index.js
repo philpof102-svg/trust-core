@@ -41,15 +41,21 @@ function isSuspiciousTld(url) { const t = tldOf(url); return !!t && !COMMON_TLDS
  *   lawgeckoFlag: {key,severity,detail} | null,
  * }
  */
-function buildShield(signals = {}) {
+function buildShield(signals = {}, { trustedSignals = false } = {}) {
   const flags = [];
   const s = signals || {};
 
-  // 0a) DENY — safety-critical, checked FIRST and FAIL-CLOSED. Absent availability ⇒ red (unavailable),
-  //     never a fall-through that could go green (MainStreet's own denylist-unavailable → red rule).
-  const deny = s.deny || {};
-  if (deny.available === false) {
-    return { color: 'red', denylistUnavailable: true, reasonShort: 'denylist-unavailable',
+  // 0a) DENY — safety-critical, checked FIRST and FAIL-CLOSED. The gate is POSITIVE: the caller must
+  //     PROVE screening actually ran (deny.available === true, a real boolean). EVERY other state —
+  //     omitted, null, {}, available:'false'|0|undefined, or any non-true value — reads as "screening
+  //     unavailable → refuse", never a fall-through that could reach green. Absence of screening is
+  //     never absence of risk (mirrors BIII screen.js `available:false ⇒ never clean`). A negative check
+  //     (`deny.available === false`) only caught an EXPLICIT false and let an omitted/null/{} deny lens
+  //     sail through to green — a decentralized classifier that fails open is strictly worse than the
+  //     centralized one it replaces, so the guard is inverted to require proof of availability.
+  const deny = s.deny;
+  if (!deny || deny.available !== true) {
+    return { color: 'red', denylistUnavailable: true, reasonShort: 'denylist-unavailable', asOf: (deny && deny.asOf) || null,
       flags: [{ key: 'denylist-unavailable', severity: 'high', detail: 'Known-bad screening unavailable — cannot confirm this address is not known-bad; refusing by default.' }],
       explainer: 'BLOCKED (fail-closed): the known-bad screen could not be consulted, so this address cannot be confirmed safe.' };
   }
@@ -59,23 +65,36 @@ function buildShield(signals = {}) {
       explainer: `BLOCKED: ${deny.entry.reason}. Do not pay this address — confirmed unsafe.` };
   }
 
-  // 0b) ALLOW — an OPERATOR entry forces green; an 'auto-allowlist' entry is advisory and falls through.
+  // 0b) ALLOW — an OPERATOR entry forces green, but ONLY when the caller attests the signal bag is
+  //     locally trusted (opts.trustedSignals). The allowlist is meaningful only from the operator's own
+  //     curated store; in an untrusted/relayed bag `allow` is just another field an attacker can forge
+  //     (inject source:'known-infra' to force green on a risky address). Absent that attestation EVERY
+  //     allow entry — operator or auto — is advisory and falls through to the risk checks. (Deny already
+  //     ran first and positively, so this can never rescue a denylisted address regardless.)
   const allowEntry = s.allow && s.allow.entry;
-  if (allowEntry && allowEntry.source !== 'auto-allowlist') {
+  if (trustedSignals && allowEntry && allowEntry.source !== 'auto-allowlist') {
     return { color: 'green', allowlisted: true, allowlistLabel: allowEntry.label, reasonShort: 'allowlisted',
       flags: [{ key: 'allowlisted', severity: 'positive', detail: `Allowlisted (${allowEntry.label}): ${allowEntry.reason} · source: ${allowEntry.source}` }],
       explainer: `TRUSTED: ${allowEntry.label}. ${allowEntry.reason}.` };
   }
   let singlePayer = false;
-  if (allowEntry) flags.push({ key: 'auto-allowlisted', severity: 'positive', detail: `Auto-allowlisted (${allowEntry.label}) — advisory only, risk checks still apply.` });
+  if (allowEntry) flags.push({ key: allowEntry.source === 'auto-allowlist' ? 'auto-allowlisted' : 'allowlist-advisory', severity: 'positive',
+    detail: `Allowlist hint (${allowEntry.label}, source: ${allowEntry.source})${trustedSignals ? '' : ' — signals untrusted, advisory only'}; risk checks still apply.` });
 
   // 1) single-payer / concentrated-payer (from observed settlements). Absent ⇒ skipped (unverified).
   const st = s.settlement;
   if (st && Array.isArray(st.payerShares) && st.payerShares.length) {
+    const shares = st.payerShares.map(Number);
     const total = Number(st.totalVol) || 0;
-    const top = Math.max(...st.payerShares.map(Number));
-    if (st.payerShares.length === 1 && total > 0.5) { flags.push({ key: 'single-payer', severity: 'high', detail: `100% of $${total.toFixed(2)} volume from 1 buyer — sybil signal.` }); singlePayer = true; }
-    else if (top > 0.8 && total > 1) flags.push({ key: 'concentrated-payer', severity: 'medium', detail: `${Math.round(top * 100)}% of volume from 1 buyer.` });
+    if (shares.some((x) => !Number.isFinite(x))) {
+      // present-but-malformed payer distribution: a NaN would silently suppress Math.max and hide the
+      // sybil/concentration check — treat as unverified (do-not-clear), never as a passing check.
+      flags.push({ key: 'settlement-malformed', severity: 'medium', detail: 'Settlement payer-share lens present but malformed (non-numeric shares) — cannot assess payer concentration; treating as unverified.' });
+    } else {
+      const top = Math.max(...shares);
+      if (shares.length === 1 && total > 0.5) { flags.push({ key: 'single-payer', severity: 'high', detail: `100% of $${total.toFixed(2)} volume from 1 buyer — sybil signal.` }); singlePayer = true; }
+      else if (top > 0.8 && total > 1) flags.push({ key: 'concentrated-payer', severity: 'medium', detail: `${Math.round(top * 100)}% of volume from 1 buyer.` });
+    }
   }
 
   // 2) fresh-operator (block-derived) & 5) dormant & 6) never-paid — all from settlement block bounds.
@@ -91,10 +110,20 @@ function buildShield(signals = {}) {
   }
   if (st && Number(st.count) === 0) flags.push({ key: 'never-paid', severity: 'medium', detail: 'No x402 settlement ever received — endpoint exists but never used.' });
 
-  // 3) SLA probes
+  // 3) SLA probes. Guard the NaN escape: a present lens with n>0 but a non-finite oks must NOT silently
+  //    skip the all-probes-failed check — dropping one field could otherwise hide a fully-dead endpoint.
+  //    A present-but-malformed probe count is treated as "cannot confirm any passed" → medium, never a pass.
   const sla = s.sla;
-  if (sla && Number(sla.n) > 0 && Number(sla.oks) === 0) flags.push({ key: 'all-probes-failed', severity: 'high', detail: `Every SLA probe (${sla.n}) failed — endpoint dead or hostile.` });
-  else if (sla && Number(sla.n) === 0) flags.push({ key: 'no-probes-yet', severity: 'low', detail: 'No SLA probes recorded yet — endpoint unverified.' });
+  if (sla != null) {
+    const n = Number(sla.n), oks = Number(sla.oks);
+    if (Number.isFinite(n) && n > 0 && Number.isFinite(oks)) {
+      if (oks === 0) flags.push({ key: 'all-probes-failed', severity: 'high', detail: `Every SLA probe (${n}) failed — endpoint dead or hostile.` });
+    } else if (Number.isFinite(n) && n === 0) {
+      flags.push({ key: 'no-probes-yet', severity: 'low', detail: 'No SLA probes recorded yet — endpoint unverified.' });
+    } else {
+      flags.push({ key: 'sla-malformed', severity: 'medium', detail: 'SLA probe lens present but malformed (non-numeric counts) — cannot confirm probes passed; treating as unverified.' });
+    }
+  }
 
   // 4) resource path: http / suspicious TLD / admin route
   const path = s.bazaar && s.bazaar.resourcePath;
@@ -156,9 +185,11 @@ function isAllowed(decision, score, minScore = 30) {
   return true;
 }
 
-/** verdict — the whole judgment in one call: signals → shield → decision. Pure, offline, deterministic. */
-function verdict(signals, scoreRow, { minScore = 30 } = {}) {
-  const shield = buildShield(signals);
+/** verdict — the whole judgment in one call: signals → shield → decision. Pure, offline, deterministic.
+ *  opts.trustedSignals attests the signal bag came from a locally-trusted source (the operator's own DB
+ *  or this node's own observation) — required to honor the operator-allowlist green short-circuit. */
+function verdict(signals, scoreRow, { minScore = 30, trustedSignals = false } = {}) {
+  const shield = buildShield(signals, { trustedSignals });
   const d = preflightDecision(shield, scoreRow);
   return { decision: d.decision, reasoning: d.reasoning, allowed: isAllowed(d.decision, scoreRow && scoreRow.score, minScore), shield };
 }

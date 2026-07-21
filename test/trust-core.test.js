@@ -23,8 +23,9 @@ t('a denylisted address → red/BLOCK, overriding any score', () => {
   assert.equal(preflightDecision(shield, { score: 100, job_count: 50 }).decision, 'BLOCK');
 });
 
-t('an OPERATOR allowlist entry forces green; an auto-allowlist entry falls through to risk checks', () => {
-  assert.equal(buildShield({ deny: OK_DENY, allow: { entry: { label: 'infra', reason: 'system', source: 'known-infra' } } }).color, 'green');
+t('an OPERATOR allowlist entry forces green ONLY with trustedSignals; an auto entry falls through', () => {
+  // operator vouch requires the caller to attest the signal bag is locally trusted
+  assert.equal(buildShield({ deny: OK_DENY, allow: { entry: { label: 'infra', reason: 'system', source: 'known-infra' } } }, { trustedSignals: true }).color, 'green');
   // auto-allowlisted + a single-payer sybil signal → still not a clean green (falls through)
   const s = buildShield({ deny: OK_DENY, allow: { entry: { label: 'x', reason: 'y', source: 'auto-allowlist' } },
     settlement: { payerShares: [1], totalVol: 5, count: 3 } });
@@ -50,10 +51,9 @@ t('color aggregation matches MainStreet: 1 high → red; 3 medium → red; 1 med
 
 t('single-payer AND fresh-operator together → yellow (the combined sybil heuristic)', () => {
   const s = buildShield({ deny: OK_DENY, settlement: { payerShares: [1], totalVol: 5, count: 3, firstBlock: 1000, headBlock: 2000, lastBlock: 2000 } });
-  // single-payer is 'high' → red by itself; verify the combined path with only-medium is yellow
   const s2 = buildShield({ deny: OK_DENY, settlement: { payerShares: [0.9, 0.1], totalVol: 5, count: 3, firstBlock: 1000, headBlock: 2000, lastBlock: 2000 } });
   assert.equal(s.color, 'red');                       // single-payer high
-  assert.equal(s2.color, 'yellow');                   // concentrated (med) + fresh (med) = 2 med → yellow? med>=3=red, 2 med → yellow
+  assert.equal(s2.color, 'yellow');                   // concentrated (med) + fresh (med) = 2 med → yellow
 });
 
 t('DETERMINISM: the same signals always yield the same shield + decision (portable across nodes)', () => {
@@ -76,6 +76,64 @@ t('isAllowed gate: BLOCK always refused; CAUTION refused below minScore; PROCEED
   assert.equal(isAllowed('CAUTION', 10, 30), false);
   assert.equal(isAllowed('CAUTION', 40, 30), true);
   assert.equal(isAllowed('PROCEED_LOW_VALUE', 0), true);
+});
+
+// ── ADVERSARIAL: the fail-open the design workflow caught. Every one of these MUST refuse. ────────────
+console.log('\n  adversarial — the deny gate must fail CLOSED on omission/malformation, not just explicit false:');
+
+t('ATTACK: an OMITTED deny lens (verdict({}, {score:99})) → BLOCK, never PROCEED', () => {
+  const v = verdict({}, { score: 99 });
+  assert.equal(v.shield.denylistUnavailable, true, 'no deny lens ⇒ screening unavailable');
+  assert.equal(v.decision, 'BLOCK');
+  assert.equal(v.allowed, false, 'a high score must NOT clear a missing deny lens');
+});
+
+t('ATTACK: every non-true deny.available (null/{}/"false"/0/undefined) fails CLOSED to BLOCK', () => {
+  const badDeny = [undefined, null, {}, { available: 'false' }, { available: 0 }, { available: undefined }, { entry: { reason: 'x' } /* no available */ }];
+  for (const d of badDeny) {
+    const v = verdict(d === undefined ? {} : { deny: d }, { score: 99 });
+    assert.equal(v.allowed, false, 'deny=' + JSON.stringify(d) + ' must be refused');
+    assert.equal(v.decision, 'BLOCK', 'deny=' + JSON.stringify(d) + ' must BLOCK');
+  }
+});
+
+t('ATTACK: only a genuine boolean available:true clears the gate (proof-of-screening, not truthiness)', () => {
+  assert.equal(buildShield({ deny: { available: true, entry: null } }).color, 'green');   // the one accepted state
+  assert.equal(buildShield({ deny: { available: 1, entry: null } }).color, 'red');         // truthy but not boolean ⇒ refuse
+});
+
+t('ATTACK: a forged operator-allowlist in an UNTRUSTED bag cannot force green (rescues nothing risky)', () => {
+  // no trustedSignals attestation → the operator short-circuit is disabled; the risk check still runs
+  const forged = { deny: OK_DENY, allow: { entry: { label: 'infra', reason: 'trust me', source: 'known-infra' } },
+    sla: { n: 4, oks: 0 } };   // all-probes-failed = high
+  const s = buildShield(forged);                        // default trustedSignals:false
+  assert.notEqual(s.color, 'green', 'a forged operator vouch must not paint over a red risk');
+  assert.equal(s.color, 'red');
+  assert.ok(s.flags.some((f) => f.key === 'allowlist-advisory'), 'the untrusted vouch is downgraded to advisory');
+  // and it still cannot rescue a denylisted address even WITH trust
+  assert.equal(buildShield({ deny: { available: true, entry: { reason: 'OFAC' } }, allow: { entry: { source: 'known-infra' } } }, { trustedSignals: true }).color, 'red');
+});
+
+t('ATTACK: NaN-escape — a present SLA lens with n>0 but oks dropped cannot skip its flag', () => {
+  const s = buildShield({ deny: OK_DENY, sla: { n: 5 } });   // oks omitted ⇒ was silently skipped before
+  assert.notEqual(s.color, 'green', 'a malformed probe lens must not read clean');
+  assert.ok(s.flags.some((f) => f.key === 'sla-malformed'), 'malformed SLA lens flagged, not skipped');
+});
+
+t('ATTACK: NaN-escape — a present settlement lens with a non-numeric share cannot suppress the sybil check', () => {
+  const s = buildShield({ deny: OK_DENY, settlement: { payerShares: ['abc'], totalVol: 5, count: 3 } });
+  assert.notEqual(s.color, 'green', 'a malformed payer-share lens must not read clean');
+  assert.ok(s.flags.some((f) => f.key === 'settlement-malformed'), 'malformed settlement lens flagged, not skipped');
+});
+
+t('REGRESSION: dropping the aggregate lenses (BIII cold start) still honestly degrades, not blocks', () => {
+  // the intended honest-degrade: valid local screen (available:true, not listed) + no aggregates observed
+  // ⇒ green-UNVERIFIED ⇒ PROCEED_LOW_VALUE (low-value only), NOT a block and NOT a confident PROCEED.
+  const v = verdict({ deny: OK_DENY }, null);
+  assert.equal(v.shield.color, 'green');
+  assert.equal(v.shield.reasonShort, 'green-unverified');
+  assert.equal(v.decision, 'PROCEED_LOW_VALUE');
+  assert.equal(v.allowed, true);
 });
 
 console.log('\n' + pass + ' passed, ' + fail + ' failed');

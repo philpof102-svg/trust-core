@@ -31,21 +31,39 @@ classifier*.
 
 ## The one invariant: fail **closed**, never open
 
-The known-bad **deny** signal is safety-critical, so its **absence** reads as *"screening unavailable →
-refuse"*, never *"not denylisted → clear"*. Every other signal is a risk **enhancer** (it can only add
-caution); its absence honestly means *unverified* → `green-unverified` / `PROCEED_LOW_VALUE`, never a
-confident green. **A decentralized classifier that fails open is worse than a centralized one** — this
-library is built so it fails closed.
+The known-bad **deny** signal is safety-critical, so the gate is **positive**: the caller must *prove*
+screening ran (`deny.available === true`, a genuine boolean). **Every** other state — the field omitted,
+`null`, `{}`, `available: 'false' | 0 | 1 | undefined`, or any non-`true` value — reads as *"screening
+unavailable → refuse"*, never *"not denylisted → clear"*. Absence of screening is never absence of risk.
+(A negative check like `if (available === false)` would only catch an *explicit* false and let an omitted
+lens sail through to green — the exact fail-open this library is built to prevent.)
+
+Every other signal is a risk **enhancer** (it can only add caution); its absence honestly means
+*unverified* → `green-unverified` / `PROCEED_LOW_VALUE`, never a confident green. A **present-but-malformed**
+lens (a NaN share, a probe count with the passes dropped) is treated as *unverified*, never as a passing
+check — you cannot buy a greener verdict by supplying a broken signal. **A decentralized classifier that
+fails open is worse than a centralized one** — this library is built so it fails closed.
+
+### Trust boundary — where signals come from matters
+
+`allow` (operator vouch) and `settlement.payerShares` are attacker-fabricable if the signal bag is
+relayed from a counterparty. So the operator-allowlist **green short-circuit** only fires when the caller
+attests the bag is locally trusted: `verdict(signals, scoreRow, { trustedSignals: true })` (the operator's
+own DB, or this node's own observation). Without that flag, an `allow` entry is advisory and falls through
+to the risk checks — a forged `source: 'known-infra'` can never paint over a red. (Deny always runs first
+and positively, so no `allow` can rescue a denylisted address regardless.)
 
 ## API
 
-- `buildShield(signals)` → `{ color, flags[], reasonShort, explainer, denylisted?, denylistUnavailable?, allowlisted? }`
+- `buildShield(signals, {trustedSignals=false})` → `{ color, flags[], reasonShort, explainer, denylisted?, denylistUnavailable?, allowlisted? }`
 - `preflightDecision(shield, scoreRow)` → `{ decision, reasoning }` (verbatim from MainStreet's core)
 - `isAllowed(decision, score, minScore=30)` → `boolean`
-- `verdict(signals, scoreRow, {minScore})` → `{ decision, reasoning, allowed, shield }`
+- `verdict(signals, scoreRow, {minScore=30, trustedSignals=false})` → `{ decision, reasoning, allowed, shield }`
 
-See the `signals` shape in `index.js`. Every field is optional except that `deny.available` **must** be
-supplied (fail-closed). Run `npm test` — pure, offline, deterministic.
+See the `signals` shape in `index.js`. Every field is optional except that `deny` **must** carry a genuine
+`available: true` (with `entry: {reason,severity} | null`) or the verdict fails closed to BLOCK. Pass
+`trustedSignals: true` only when the signal bag is locally trusted (see the trust boundary above). Run
+`npm test` — pure, offline, deterministic; the suite includes the adversarial fail-closed cases.
 
 ## Where the signals come from
 
