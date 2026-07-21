@@ -114,16 +114,21 @@ t('ATTACK: a forged operator-allowlist in an UNTRUSTED bag cannot force green (r
   assert.equal(buildShield({ deny: { available: true, entry: { reason: 'OFAC' } }, allow: { entry: { source: 'known-infra' } } }, { trustedSignals: true }).color, 'red');
 });
 
-t('ATTACK: NaN-escape — a present SLA lens with n>0 but oks dropped cannot skip its flag', () => {
+t('ATTACK: NaN-escape — a present SLA lens with n>0 but oks dropped REFUSES (high ⇒ red/BLOCK)', () => {
   const s = buildShield({ deny: OK_DENY, sla: { n: 5 } });   // oks omitted ⇒ was silently skipped before
-  assert.notEqual(s.color, 'green', 'a malformed probe lens must not read clean');
-  assert.ok(s.flags.some((f) => f.key === 'sla-malformed'), 'malformed SLA lens flagged, not skipped');
+  assert.equal(s.color, 'red', 'corruption must never grade below the HIGH check it masks (all-probes-failed)');
+  assert.ok(s.flags.some((f) => f.key === 'sla-malformed' && f.severity === 'high'), 'malformed SLA lens = high, not medium');
+  assert.equal(preflightDecision(s, { score: 99 }).decision, 'BLOCK');
 });
 
-t('ATTACK: NaN-escape — a present settlement lens with a non-numeric share cannot suppress the sybil check', () => {
-  const s = buildShield({ deny: OK_DENY, settlement: { payerShares: ['abc'], totalVol: 5, count: 3 } });
-  assert.notEqual(s.color, 'green', 'a malformed payer-share lens must not read clean');
-  assert.ok(s.flags.some((f) => f.key === 'settlement-malformed'), 'malformed settlement lens flagged, not skipped');
+t('ATTACK: NaN-escape — a malformed payer-share lens REFUSES (high ⇒ red/BLOCK, ≥ the single-payer it hides)', () => {
+  // the proven fail-open: Infinity volume made shares NaN; legacy fired single-payer (high/BLOCK) while
+  // a medium malformed flag only gave CAUTION — allowed at score>=30. Corruption now grades HIGH.
+  const s = buildShield({ deny: OK_DENY, settlement: { payerShares: [Infinity / Infinity], totalVol: Infinity, count: 3 } });
+  assert.equal(s.color, 'red', 'a payment the legacy classifier refused must never become allowed');
+  assert.ok(s.flags.some((f) => f.key === 'settlement-malformed' && f.severity === 'high'));
+  assert.equal(preflightDecision(s, { score: 55, job_count: 9 }).decision, 'BLOCK');
+  assert.equal(isAllowed('BLOCK', 55), false);
 });
 
 // ── PRESENTATION PARITY with the hosted classifier (PARITY.md D1-D22) ────────────────────────────────

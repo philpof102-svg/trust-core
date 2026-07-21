@@ -12,11 +12,14 @@
  * data is re-verifiable (settlements are on-chain, known-bad is public).
  *
  * PARITY: flag keys/severities, detail strings, flag ORDER, reasonShort/explainer formats and the color
- * rollup are kept BYTE-IDENTICAL to the hosted classifier (avisradar trust-shield.js) so the hosted
- * service can delegate here with a provable fixture diff (see PARITY.md). The deliberate exceptions are
- * safety HARDENING on branches the hosted DB adapter can never reach: the positive-availability deny
- * gate, the trustedSignals allowlist gate, and the malformed-lens guards — each yields extra caution,
- * never extra trust.
+ * rollup are kept BYTE-IDENTICAL to the hosted classifier (avisradar trust-shield.js) ON WELL-FORMED
+ * DATA, so the hosted service can delegate here with a provable fixture diff (see PARITY.md). The
+ * deliberate exceptions are safety HARDENING: the positive-availability deny gate, the trustedSignals
+ * allowlist gate, and the malformed-lens guards. The malformed guards ARE reachable through a real DB
+ * adapter — SQLite's dynamic typing lets corrupt/tampered rows produce Infinity volumes or TEXT block
+ * numbers (an adversarial pass proved it) — which is exactly why they are severity HIGH: corrupted
+ * observation must never grade below the risk it masks. Each exception yields extra caution, never
+ * extra trust; on corrupt data this classifier is deliberately STRICTER than the legacy one.
  *
  * THE ONE INVARIANT (fail-CLOSED, never open): the known-bad DENY signal is safety-critical, so its
  * ABSENCE must read as "screening unavailable → refuse", NOT as "not denylisted → clear". Every other
@@ -152,7 +155,11 @@ function buildShield(signals = {}, { trustedSignals = false } = {}) {
     const shares = st.payerShares.map(Number);
     const total = Number(st.totalVol) || 0;
     if (shares.some((x) => !Number.isFinite(x))) {
-      flags.push({ key: 'settlement-malformed', severity: 'medium', detail: 'Settlement payer-share lens present but malformed (non-numeric shares) — cannot assess payer concentration; treating as unverified.' });
+      // HIGH, not medium: a malformed payer-share lens means the observation data is corrupted or
+      // tampered (e.g. a hostile TEXT amount CASTing to Infinity), and the sybil check it replaces is
+      // itself a HIGH flag — grading corruption below the risk it hides was a proven fail-open vs the
+      // legacy classifier (Infinity single-payer: legacy BLOCK, malformed-medium only CAUTION).
+      flags.push({ key: 'settlement-malformed', severity: 'high', detail: 'Settlement payer-share lens present but malformed (non-numeric shares) — cannot assess payer concentration; refusing (corrupted observation is not unverified, it is untrustworthy).' });
     } else {
       const top = Math.max(...shares);
       if (shares.length === 1 && total > 0.5) { flags.push({ key: 'single-payer', severity: 'high', detail: `100% of $${total.toFixed(2)} volume from 1 buyer — sybil signal.` }); singlePayer = true; }
@@ -182,7 +189,9 @@ function buildShield(signals = {}, { trustedSignals = false } = {}) {
     } else if (Number.isFinite(n) && n === 0) {
       flags.push({ key: 'no-probes-yet', severity: 'low', detail: 'No SLA probes recorded yet — endpoint unverified.' });
     } else {
-      flags.push({ key: 'sla-malformed', severity: 'medium', detail: 'SLA probe lens present but malformed (non-numeric counts) — cannot confirm probes passed; treating as unverified.' });
+      // HIGH for the same reason as settlement-malformed: the check this corruption hides
+      // (all-probes-failed) is itself HIGH — corruption must never grade below the risk it masks.
+      flags.push({ key: 'sla-malformed', severity: 'high', detail: 'SLA probe lens present but malformed (non-numeric counts) — cannot confirm probes passed; refusing (corrupted observation is not unverified, it is untrustworthy).' });
     }
   }
 
