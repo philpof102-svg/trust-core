@@ -74,5 +74,54 @@ t('dispatcher routes by subjectType (agent / deployer / default business)', () =
   assert.equal(computeScore({ rating: 5, reviewCount: 1000 }), computeScoreBusiness({ rating: 5, reviewCount: 1000 }));
 });
 
+// ── 2026-08-12: "no data" was scoring as "paid today", and the fallback was dead code ────────────
+// `finite(v, fallback)` arrived with ab33fbc to stop NaN escaping the clamp. It does. But
+// `Number(null)` is 0 and `Number.isFinite(0)` is true, so `finite(null, 30)` returns 0, never 30 —
+// and the producer sends exactly null: leaderboard-builder's loadSettlements() returns null when an
+// address has NO settlements, which buildMetrics propagates as `daysSinceLastJob: null`. So an
+// address that was NEVER PAID scored with FULL recency, identical to one paid today: 48 vs 48 on a
+// 100-job agent, 13 points above the fallback this file declares. The neutral value became the most
+// flattering assertion, which is the fail-OPEN direction.
+// The hosted implementation (avisradar oracle.js) never had this — it reads `Number(x ?? 30)`, and
+// the vendored header promises byte-identity with it. Parity was fuzzed 1100/1100 at extraction
+// (36f1c5b) and never re-run, so the regression rode in behind a comment that still said `?? not ||`.
+// Both directions are pinned below: null/undefined take the fallback, NaN still cannot escape, and a
+// legitimate 0 still means "active today" (the original `??`-not-`||` fix, which must not be undone).
+t('recency: NO DATA (null) takes the declared fallback — it is NOT "active today"', () => {
+  const base = { jobCount: 100, successRate: null, alive: true, ageDays: 300, snapshotDaysLast30: 30, tagCount: 3 };
+  const jamais = computeActivityScore({ ...base, daysSinceLastJob: null });
+  const absent = computeActivityScore({ ...base, daysSinceLastJob: undefined });
+  const aujourdhui = computeActivityScore({ ...base, daysSinceLastJob: 0 });
+  const repli = computeActivityScore({ ...base, daysSinceLastJob: 30 });
+  assert.equal(jamais, absent, 'null must read like undefined — both are "we hold no settlement"');
+  assert.equal(jamais, repli, 'null must land on the declared 30-day fallback');
+  assert.ok(jamais < aujourdhui, 'never-paid (' + jamais + ') must score BELOW paid-today (' + aujourdhui + ')');
+});
+
+t('recency: the same hole in computeScoreAgent — null takes its 365 fallback, not day zero', () => {
+  const base = { successRate: 0.9, jobCount: 100, usdcVolume: 0 };
+  const jamais = computeScoreAgent({ ...base, daysSinceLastJob: null });
+  assert.equal(jamais, computeScoreAgent({ ...base, daysSinceLastJob: undefined }), 'null reads like undefined');
+  assert.equal(jamais, computeScoreAgent({ ...base, daysSinceLastJob: 365 }), 'null lands on the declared 365-day fallback');
+  assert.ok(jamais < computeScoreAgent({ ...base, daysSinceLastJob: 0 }), 'never-paid scores below paid-today');
+  // Third call site, same hole: a deployer that never launched must not read as "launched today".
+  const dep = { launchCount: 5, survivalRate: 1, cumulativeLiquidityUsd: 1e6, platformDiversity: 3, walletAgeDays: 365 };
+  assert.equal(computeScoreDeployer({ ...dep, daysSinceLastLaunch: null }),
+    computeScoreDeployer({ ...dep, daysSinceLastLaunch: 365 }), 'deployer: null takes the 365 fallback');
+  assert.ok(computeScoreDeployer({ ...dep, daysSinceLastLaunch: null })
+    < computeScoreDeployer({ ...dep, daysSinceLastLaunch: 0 }), 'deployer: never-launched scores below launched-today');
+});
+
+t('recency: the NaN hardening SURVIVES, and a legitimate 0 still means active today', () => {
+  const base = { jobCount: 100, successRate: null, alive: true, ageDays: 300, snapshotDaysLast30: 30, tagCount: 3 };
+  const repli = computeActivityScore({ ...base, daysSinceLastJob: 30 });
+  assert.equal(computeActivityScore({ ...base, daysSinceLastJob: NaN }), repli, 'NaN still cannot escape into the clamp');
+  assert.equal(computeActivityScore({ ...base, daysSinceLastJob: 'pas un nombre' }), repli, 'a non-numeric string still takes the fallback');
+  // The ORIGINAL fix (`??` not `||`): 0 is a legitimate reading, not a missing one.
+  assert.ok(computeActivityScore({ ...base, daysSinceLastJob: 0 }) > repli, 'a measured 0 must still beat the fallback');
+  assert.ok(computeScoreAgent({ successRate: 0.9, jobCount: 100, usdcVolume: 0, daysSinceLastJob: 0 })
+    > computeScoreAgent({ successRate: 0.9, jobCount: 100, usdcVolume: 0, daysSinceLastJob: 365 }), 'same for the agent scorer');
+});
+
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
